@@ -60,6 +60,9 @@ public:
     AsyncSocksProxySocket(const AsyncSocksProxySocket&) = delete;
     AsyncSocksProxySocket& operator=(const AsyncSocksProxySocket&) = delete;
 
+    int Bind(const SocketAddress&) override {
+        return BufferedReadAdapter::Bind(SocketAddress(proxy_.ipaddr(), 0));
+    }
     int Connect(const SocketAddress& addr) override;
     SocketAddress GetRemoteAddress() const override;
     int Close() override;
@@ -792,7 +795,7 @@ public:
     }
 
     webrtc::Socket *CreateSocket(int family, int type) override {
-        auto socket = _factory->Create(family, type);
+        auto socket = _factory->Create(webrtc::SocketAddress(_proxy.host, _proxy.port).family(), type);
         if (!socket) {
             return nullptr;
         }
@@ -1028,6 +1031,10 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
     
     _underlyingSocketFactory = _threads->getNetworkThread()->socketserver();
     
+    if (_proxy) {
+        _reflectorSocketFactory = std::make_unique<Socks5TcpSocketFactory>(_underlyingSocketFactory, *_proxy);
+    }
+
     _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
     if (getCustomParameterBool(_customParameters, "network_standalone_reflectors")) {
         _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(_underlyingSocketFactory, _proxy, true);
@@ -1091,7 +1098,7 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
         }
     }
     
-    _relayPortFactory.reset(new ReflectorRelayPortFactory(_rtcServers, standaloneReflectorMode, standaloneReflectorRoleId, _underlyingSocketFactory, getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip")));
+    _relayPortFactory.reset(new ReflectorRelayPortFactory(_rtcServers, standaloneReflectorMode, standaloneReflectorRoleId, _reflectorSocketFactory ? _reflectorSocketFactory.get() : _underlyingSocketFactory, getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip")));
 
     _portAllocator.reset(new webrtc::BasicPortAllocator(_env, _networkManager.get(), _socketFactory.get(), _turnCustomizer.get(), _relayPortFactory.get()));
 

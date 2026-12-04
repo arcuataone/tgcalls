@@ -117,6 +117,7 @@ private:
     std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
     std::unique_ptr<webrtc::NetworkManager> _networkManager;
     std::unique_ptr<webrtc::TurnCustomizer> _turnCustomizer;
+    std::unique_ptr<webrtc::SocketFactory> _reflectorSocketFactory;
     std::unique_ptr<webrtc::RelayPortFactoryInterface> _relayPortFactory;
     std::unique_ptr<webrtc::BasicPortAllocator> _portAllocator;
     std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface> _asyncResolverFactory;
