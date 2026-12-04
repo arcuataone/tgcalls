@@ -1,4 +1,9 @@
 #include "v2/NativeNetworkingImpl.h"
+#include <cerrno>
+#include <deque>
+#include "rtc_base/byte_buffer.h"
+#include "rtc_base/socket_adapters.h"
+#include "rtc_base/socket_factory.h"
 #include "p2p/base/p2p_constants.h"
 #include "api/environment/environment_factory.h"
 #include "rtc_base/time_utils.h"
@@ -37,13 +42,779 @@ namespace tgcalls {
 
 namespace {
 
+using webrtc::BufferedReadAdapter;
+using webrtc::ByteBufferReader;
+using webrtc::ByteBufferWriter;
+using webrtc::Socket;
+using webrtc::SocketAddress;
+
+class AsyncSocksProxySocket : public BufferedReadAdapter {
+public:
+    AsyncSocksProxySocket(Socket* socket,
+                          const SocketAddress& proxy,
+                          absl::string_view username,
+                          const std::string& password,
+                          uint8_t command = 1);
+    ~AsyncSocksProxySocket() override;
+
+    AsyncSocksProxySocket(const AsyncSocksProxySocket&) = delete;
+    AsyncSocksProxySocket& operator=(const AsyncSocksProxySocket&) = delete;
+
+    int Connect(const SocketAddress& addr) override;
+    SocketAddress GetRemoteAddress() const override;
+    int Close() override;
+    ConnState GetState() const override;
+
+    uint16_t GetBoundPort() const {
+        return bound_port_;
+    }
+
+protected:
+    void OnConnectEvent(Socket* socket) override;
+    void ProcessInput(char* data, size_t* len) override;
+
+private:
+    void SendHello();
+    void SendAuth();
+    void SendConnect();
+    void Error(int error);
+
+    enum State {
+        SS_INIT,
+        SS_HELLO,
+        SS_AUTH,
+        SS_CONNECT,
+        SS_TUNNEL,
+        SS_ERROR
+    };
+
+    State state_;
+    SocketAddress proxy_;
+    SocketAddress dest_;
+    std::string user_;
+    std::string pass_;
+    uint8_t command_;
+    uint16_t bound_port_ = 0;
+};
+
+AsyncSocksProxySocket::AsyncSocksProxySocket(
+        Socket* socket,
+        const SocketAddress& proxy,
+        absl::string_view username,
+        const std::string& password,
+        uint8_t command)
+        : BufferedReadAdapter(socket, 1024),
+          state_(SS_ERROR),
+          proxy_(proxy),
+          user_(username),
+          pass_(password),
+          command_(command) {
+}
+
+AsyncSocksProxySocket::~AsyncSocksProxySocket() = default;
+
+int AsyncSocksProxySocket::Connect(const SocketAddress& addr) {
+  dest_ = addr;
+  state_ = SS_INIT;
+
+  BufferInput(true);
+
+  return BufferedReadAdapter::Connect(proxy_);
+}
+
+SocketAddress AsyncSocksProxySocket::GetRemoteAddress() const {
+  return dest_;
+}
+
+int AsyncSocksProxySocket::Close() {
+  state_ = SS_ERROR;
+  dest_.Clear();
+
+  return BufferedReadAdapter::Close();
+}
+
+Socket::ConnState AsyncSocksProxySocket::GetState() const {
+  if (state_ < SS_TUNNEL) {
+    return CS_CONNECTING;
+  }
+
+  if (state_ == SS_TUNNEL) {
+    return CS_CONNECTED;
+  }
+
+  return CS_CLOSED;
+}
+
+void AsyncSocksProxySocket::OnConnectEvent(Socket* socket) {
+  SendHello();
+}
+
+void AsyncSocksProxySocket::ProcessInput(char* data, size_t* len) {
+  RTC_DCHECK(state_ < SS_TUNNEL);
+
+  ByteBufferReader response(std::span(reinterpret_cast<const uint8_t*>(data), *len));
+
+  if (state_ == SS_HELLO) {
+    uint8_t version;
+    uint8_t method;
+
+    if (!response.ReadUInt8(&version) ||
+        !response.ReadUInt8(&method)) {
+      return;
+    }
+
+    if (version != 5) {
+      Error(0);
+      return;
+    }
+
+    if (method == 0) {
+      SendConnect();
+    } else if (method == 2) {
+      SendAuth();
+    } else {
+      Error(SOCKET_EACCES);
+      return;
+    }
+
+  } else if (state_ == SS_AUTH) {
+    uint8_t version;
+    uint8_t status;
+
+    if (!response.ReadUInt8(&version) ||
+        !response.ReadUInt8(&status)) {
+      return;
+    }
+
+    if (version != 1 || status != 0) {
+      Error(SOCKET_EACCES);
+      return;
+    }
+
+    SendConnect();
+
+  } else if (state_ == SS_CONNECT) {
+    uint8_t version;
+    uint8_t reply;
+    uint8_t reserved;
+    uint8_t address_type;
+
+    if (!response.ReadUInt8(&version) ||
+        !response.ReadUInt8(&reply) ||
+        !response.ReadUInt8(&reserved) ||
+        !response.ReadUInt8(&address_type)) {
+      return;
+    }
+
+    if (version != 5 || reply != 0) {
+      Error(SOCKET_EACCES);
+      return;
+    }
+
+    uint16_t port;
+
+    if (address_type == 1) {
+      uint32_t address;
+
+      if (!response.ReadUInt32(&address) ||
+          !response.ReadUInt16(&port)) {
+        return;
+      }
+
+    } else if (address_type == 3) {
+      uint8_t length;
+      std::string address;
+
+      if (!response.ReadUInt8(&length) ||
+          !response.ReadString(&address, length) ||
+          !response.ReadUInt16(&port)) {
+        return;
+      }
+
+    } else if (address_type == 4) {
+      std::string address;
+
+      if (!response.ReadString(&address, 16) ||
+          !response.ReadUInt16(&port)) {
+        return;
+      }
+
+    } else {
+      Error(0);
+      return;
+    }
+    bound_port_ = port;
+    state_ = SS_TUNNEL;
+  }
+
+  // Оставляем в буфере байты, которые идут уже после SOCKS handshake.
+  *len = response.Length();
+
+  if (*len > 0) {
+    memmove(data, response.Data(), *len);
+  }
+
+  if (state_ != SS_TUNNEL) {
+    return;
+  }
+
+  const bool remainder = *len > 0;
+
+  BufferInput(false);
+  NotifyConnectEvent(this);
+
+  if (remainder) {
+    NotifyReadEvent(this);
+  }
+}
+
+void AsyncSocksProxySocket::SendHello() {
+  ByteBufferWriter request;
+
+  request.WriteUInt8(5);
+
+  if (user_.empty()) {
+    request.WriteUInt8(1);
+    request.WriteUInt8(0);
+  } else {
+    request.WriteUInt8(2);
+    request.WriteUInt8(0);
+    request.WriteUInt8(2);
+  }
+
+  DirectSend(request.Data(), request.Length());
+  state_ = SS_HELLO;
+}
+
+void AsyncSocksProxySocket::SendAuth() {
+  webrtc::ByteBufferWriterT<webrtc::ZeroOnFreeBuffer<uint8_t>> request;
+
+  request.WriteUInt8(1);
+
+  request.WriteUInt8(static_cast<uint8_t>(user_.size()));
+  request.WriteString(user_);
+
+  request.WriteUInt8(static_cast<uint8_t>(pass_.size()));
+  request.WriteString(pass_);
+
+  DirectSend(request.Data(), request.Length());
+  state_ = SS_AUTH;
+}
+
+void AsyncSocksProxySocket::SendConnect() {
+  ByteBufferWriter request;
+
+  request.WriteUInt8(5);         // VER = SOCKS5
+  request.WriteUInt8(command_);  // CMD = CONNECT(1) или UDP ASSOCIATE(3)
+  request.WriteUInt8(0);         // RSV
+
+  if (dest_.IsUnresolvedIP()) {
+    const std::string hostname = dest_.hostname();
+
+    request.WriteUInt8(3);
+    request.WriteUInt8(static_cast<uint8_t>(hostname.size()));
+    request.WriteString(hostname);
+  } else if (dest_.family() == AF_INET) {
+    request.WriteUInt8(1);
+    request.WriteUInt32(ntohl(dest_.ipaddr().ipv4_address().s_addr));
+  } else if (dest_.family() == AF_INET6) {
+    request.WriteUInt8(4);
+    const auto ip = dest_.ipaddr().ipv6_address();
+    request.Write(std::span(ip.s6_addr));
+  } else {
+    Error(EAFNOSUPPORT);
+    return;
+  }
+
+  request.WriteUInt16(dest_.port());
+
+  DirectSend(request.Data(), request.Length());
+  state_ = SS_CONNECT;
+}
+
+void AsyncSocksProxySocket::Error(int error) {
+  state_ = SS_ERROR;
+
+  BufferInput(false);
+  Close();
+
+  SetError(error != 0 ? error : SOCKET_EACCES);
+  NotifyCloseEvent(this, GetError());
+}
+
+class Socks5UdpPacketSocket final : public webrtc::AsyncPacketSocket {
+public:
+    static Socks5UdpPacketSocket *Create(
+            webrtc::SocketFactory *factory,
+            const webrtc::SocketAddress &localAddress,
+            uint16_t minPort,
+            uint16_t maxPort,
+            const Proxy &proxy) {
+
+        auto *result = new Socks5UdpPacketSocket(factory, proxy);
+
+        if (!result->initialize(localAddress, minPort, maxPort)) {
+            delete result;
+            return nullptr;
+        }
+
+        return result;
+    }
+
+    ~Socks5UdpPacketSocket() override {
+        Close();
+    }
+
+    webrtc::SocketAddress GetLocalAddress() const override {
+        if (_udpSocket) {
+            return _udpSocket->GetLocalAddress();
+        }
+        return webrtc::SocketAddress();
+    }
+
+    webrtc::SocketAddress GetRemoteAddress() const override {
+        return webrtc::SocketAddress();
+    }
+
+    int Send(
+            const void *pv,
+            size_t cb,
+            const webrtc::AsyncSocketPacketOptions &options) override {
+        SetError(EINVAL);
+        return -1;
+    }
+
+    int SendTo(
+            const void *pv,
+            size_t cb,
+            const webrtc::SocketAddress &addr,
+            const webrtc::AsyncSocketPacketOptions &options) override {
+
+        if (!_udpSocket || _closed) {
+            SetError(ENOTCONN);
+            return -1;
+        }
+        if (!_ready) {
+            if (_pending.size() >= 32) {
+                _pending.pop_front();
+            }
+
+            PendingPacket packet;
+            packet.data.resize(cb);
+            memcpy(packet.data.data(), pv, cb);
+            packet.address = addr;
+            packet.options = options;
+
+            _pending.push_back(std::move(packet));
+
+            // Для вызывающей стороны пакет принят нами в очередь.
+            return static_cast<int>(cb);
+        }
+
+        return sendNow(pv, cb, addr, options);
+    }
+
+    int Close() override {
+        _ready = false;
+        _closed = true;
+        _pending.clear();
+
+        if (_controlSocket) {
+            _controlSocket->UnsubscribeConnectEvent(this);
+            _controlSocket->UnsubscribeCloseEvent(this);
+            _controlSocket->Close();
+            _controlSocket.reset();
+        }
+
+        if (_udpSocket) {
+            int result = _udpSocket->Close();
+            _udpSocket.reset();
+            return result;
+        }
+
+        return 0;
+    }
+
+    State GetState() const override {
+        return _udpSocket ? STATE_BOUND : STATE_CLOSED;
+    }
+
+    int GetOption(webrtc::Socket::Option opt, int *value) override {
+        if (!_udpSocket) {
+            return -1;
+        }
+
+        return _udpSocket->GetOption(opt, value);
+    }
+
+    int SetOption(webrtc::Socket::Option opt, int value) override {
+        if (!_udpSocket) {
+            return -1;
+        }
+
+        return _udpSocket->SetOption(opt, value);
+    }
+
+    int GetError() const override {
+        if (!_udpSocket) {
+            return _error;
+        }
+
+        return _udpSocket->GetError();
+    }
+
+    void SetError(int error) override {
+        _error = error;
+
+        if (_udpSocket) {
+            _udpSocket->SetError(error);
+        }
+    }
+
+private:
+    struct PendingPacket {
+        std::vector<uint8_t> data;
+        webrtc::SocketAddress address;
+        webrtc::AsyncSocketPacketOptions options;
+    };
+
+    Socks5UdpPacketSocket(
+            webrtc::SocketFactory *factory,
+            const Proxy &proxy)
+            : _factory(factory),
+              _proxy(proxy) {
+    }
+
+    static int bindUdpSocket(
+            webrtc::Socket *socket,
+            const webrtc::SocketAddress &address,
+            uint16_t minPort,
+            uint16_t maxPort) {
+
+        if (address.port() != 0 || (minPort == 0 && maxPort == 0)) {
+            return socket->Bind(address);
+        }
+
+        for (uint16_t port = minPort; port <= maxPort; ++port) {
+            webrtc::SocketAddress candidate(address.ipaddr(), port);
+
+            if (socket->Bind(candidate) == 0) {
+                return 0;
+            }
+
+            if (port == 65535) {
+                break;
+            }
+        }
+
+        return -1;
+    }
+
+    bool initialize(
+            const webrtc::SocketAddress &localAddress,
+            uint16_t minPort,
+            uint16_t maxPort) {
+
+        // UDP socket, которым физически общаемся с локальным Mieru relay.
+        webrtc::Socket *udp =
+                _factory->CreateSocket(localAddress.family(), SOCK_DGRAM);
+
+        if (!udp) {
+            RTC_LOG(LS_ERROR) << "QiQi SOCKS5 UDP: can't create UDP socket";
+            return false;
+        }
+
+        if (bindUdpSocket(udp, localAddress, minPort, maxPort) < 0) {
+            RTC_LOG(LS_ERROR)
+            << "QiQi SOCKS5 UDP: UDP bind failed: "
+            << udp->GetError();
+
+            delete udp;
+            return false;
+        }
+
+        _udpSocket.reset(udp);
+
+        _udpSocket->SubscribeReadEvent(this, [this](webrtc::Socket *socket) { onUdpRead(socket); });
+
+        _udpSocket->SubscribeWriteEvent(this, [this](webrtc::Socket *socket) { onUdpWrite(socket); });
+
+        // TCP control connection SOCKS5 UDP ASSOCIATE.
+        webrtc::Socket *control =
+                _factory->CreateSocket(AF_INET, SOCK_STREAM);
+
+        if (!control) {
+            RTC_LOG(LS_ERROR)
+            << "QiQi SOCKS5 UDP: can't create control socket";
+            return false;
+        }
+
+
+        _controlSocket =
+                std::make_unique<AsyncSocksProxySocket>(
+                        control,
+                        webrtc::SocketAddress(_proxy.host, _proxy.port),
+                        _proxy.login,
+                        _proxy.password,
+                        3); // SOCKS5 UDP ASSOCIATE
+
+        _controlSocket->SubscribeConnectEvent(this, [this](webrtc::Socket *socket) { onControlConnected(socket); });
+
+        _controlSocket->SubscribeCloseEvent(this, [this](webrtc::Socket *socket, int error) { onControlClosed(socket, error); });
+
+        // RFC1928: 0.0.0.0:0 означает "дай мне UDP association".
+        in_addr anyAddress{};
+        webrtc::IPAddress anyIp(anyAddress);
+
+        const int result = _controlSocket->Connect(
+                webrtc::SocketAddress(anyIp, 0));
+
+        if (result < 0) {
+            RTC_LOG(LS_ERROR)
+            << "QiQi SOCKS5 UDP: control Connect failed: "
+            << _controlSocket->GetError();
+
+            return false;
+        }
+
+        return true;
+    }
+
+    void onControlConnected(webrtc::Socket *socket) {
+        const uint16_t relayPort =
+                _controlSocket->GetBoundPort();
+
+        if (relayPort == 0) {
+            RTC_LOG(LS_ERROR)
+            << "QiQi SOCKS5 UDP: proxy returned port 0";
+            return;
+        }
+
+        // Mieru у нас локальный, поэтому BND.ADDR нам не интересен.
+        // Берём его host и полученный BND.PORT.
+        _relayAddress =
+                webrtc::SocketAddress(_proxy.host, relayPort);
+
+        _ready = true;
+
+        auto pending = std::move(_pending);
+        _pending.clear();
+
+        for (auto &packet : pending) {
+            sendNow(
+                    packet.data.data(),
+                    packet.data.size(),
+                    packet.address,
+                    packet.options);
+        }
+
+        NotifyReadyToSend(this);
+    }
+
+    void onControlClosed(webrtc::Socket *socket, int error) {
+        RTC_LOG(LS_ERROR)
+        << "QiQi SOCKS5 UDP: control connection closed, error="
+        << error;
+
+        _ready = false;
+        _closed = true;
+        _pending.clear();
+        NotifyClosed(error);
+    }
+
+    int sendNow(
+            const void *pv,
+            size_t cb,
+            const webrtc::SocketAddress &destination,
+            const webrtc::AsyncSocketPacketOptions &options) {
+
+        if (destination.family() != AF_INET) {
+            RTC_LOG(LS_ERROR)
+            << "QiQi SOCKS5 UDP: only IPv4 is implemented";
+
+            SetError(EAFNOSUPPORT);
+            return -1;
+        }
+
+        in_addr ipv4{};
+
+        const std::string ip =
+                destination.ipaddr().ToString();
+
+        if (inet_pton(AF_INET, ip.c_str(), &ipv4) != 1) {
+            SetError(EINVAL);
+            return -1;
+        }
+
+        // RFC1928 UDP request:
+        //
+        // RSV RSV FRAG ATYP DST.ADDR DST.PORT DATA
+        //
+        std::vector<uint8_t> packet;
+        packet.resize(10 + cb);
+
+        packet[0] = 0;
+        packet[1] = 0;
+        packet[2] = 0; // FRAG
+        packet[3] = 1; // IPv4
+
+        memcpy(packet.data() + 4, &ipv4.s_addr, 4);
+
+        const uint16_t port =
+                htons(destination.port());
+
+        memcpy(packet.data() + 8, &port, 2);
+
+        memcpy(packet.data() + 10, pv, cb);
+
+        const int result =
+                _udpSocket->SendTo(
+                        packet.data(),
+                        packet.size(),
+                        _relayAddress);
+
+        if (result < 0) {
+            return -1;
+        }
+
+        webrtc::SentPacketInfo sentPacket(
+                options.packet_id,
+                webrtc::TimeMillis(),
+                options.info_signaled_after_sent);
+
+        CopySocketInformationToPacketInfo(
+                cb,
+                *this,
+                &sentPacket.info);
+
+        NotifySentPacket(this, sentPacket);
+
+        // WebRTC ожидает размер исходного payload, а не SOCKS envelope.
+        return static_cast<int>(cb);
+    }
+
+    void onUdpRead(webrtc::Socket *socket) {
+        RTC_DCHECK(socket == _udpSocket.get());
+
+        webrtc::Socket::ReceiveBuffer receiveBuffer(_buffer);
+
+        const int length =
+                _udpSocket->RecvFrom(receiveBuffer);
+
+        if (length <= 0 || receiveBuffer.source_address != _relayAddress) {
+            return;
+        }
+
+        const auto& payload =
+                receiveBuffer.payload;
+
+        const uint8_t *data =
+                payload.data();
+
+        const size_t size =
+                payload.size();
+
+        // Минимальный IPv4 SOCKS5 UDP header = 10 байт.
+        if (size < 10) {
+            return;
+        }
+
+        if (data[0] != 0 ||
+            data[1] != 0 ||
+            data[2] != 0) {
+            return;
+        }
+
+        // Пока Telegram даёт нам IPv4 endpoints.
+        if (data[3] != 1) {
+            RTC_LOG(LS_WARNING)
+            << "QiQi SOCKS5 UDP: unsupported ATYP="
+            << static_cast<int>(data[3]);
+
+            return;
+        }
+
+        in_addr sourceAddress{};
+        memcpy(&sourceAddress.s_addr, data + 4, 4);
+
+        char addressBuffer[INET_ADDRSTRLEN] = {};
+
+        if (!inet_ntop(
+                AF_INET,
+                &sourceAddress,
+                addressBuffer,
+                sizeof(addressBuffer))) {
+            return;
+        }
+
+        uint16_t sourcePort;
+        memcpy(&sourcePort, data + 8, 2);
+        sourcePort = ntohs(sourcePort);
+
+        webrtc::SocketAddress source(
+                std::string(addressBuffer),
+                sourcePort);
+
+        NotifyPacketReceived(webrtc::ReceivedIpPacket(
+                std::span(data + 10, size - 10), source,
+                webrtc::Timestamp::Micros(webrtc::TimeMicros()), receiveBuffer.ecn));
+    }
+
+    void onUdpWrite(webrtc::Socket *socket) {
+        if (_ready) {
+            NotifyReadyToSend(this);
+        }
+    }
+
+private:
+    webrtc::SocketFactory *_factory = nullptr;
+    Proxy _proxy;
+
+    std::unique_ptr<webrtc::Socket> _udpSocket;
+    std::unique_ptr<AsyncSocksProxySocket> _controlSocket;
+
+    webrtc::Buffer _buffer;
+
+    webrtc::SocketAddress _relayAddress;
+
+    std::deque<PendingPacket> _pending;
+
+    bool _ready = false;
+    bool _closed = false;
+    int _error = 0;
+};
+
+// Build the SOCKS layer under WebRTC's existing TCP framing and TLS.
+class Socks5TcpSocketFactory final : public webrtc::SocketFactory {
+public:
+    Socks5TcpSocketFactory(webrtc::SocketFactory *factory, const Proxy &proxy)
+        : _factory(factory), _proxy(proxy) {
+    }
+
+    webrtc::Socket *CreateSocket(int family, int type) override {
+        auto socket = _factory->Create(family, type);
+        if (!socket) {
+            return nullptr;
+        }
+        return new AsyncSocksProxySocket(socket.release(),
+            webrtc::SocketAddress(_proxy.host, _proxy.port), _proxy.login, _proxy.password);
+    }
+
+private:
+    webrtc::SocketFactory *_factory;
+    const Proxy &_proxy;
+};
+
 // network_standalone_reflectors: no socket of our own on the shared reflector network (0.1.2.3, WrappedNetworkManager)
 // but the reflector's (port 12345, rebound to an ephemeral port).
 class WrappedBasicPacketSocketFactory : public webrtc::PacketSocketFactory {
 public:
-    WrappedBasicPacketSocketFactory(std::unique_ptr<webrtc::BasicPacketSocketFactory> &&impl, bool standaloneReflectorMode) :
-    _impl(std::move(impl)),
-    _standaloneReflectorMode(standaloneReflectorMode) {
+    WrappedBasicPacketSocketFactory(webrtc::SocketFactory *factory, const std::optional<Proxy> &proxy,
+                                  bool standaloneReflectorMode)
+        : _impl(std::make_unique<webrtc::BasicPacketSocketFactory>(factory)),
+          _rawSocketFactory(factory),
+          _proxy(proxy),
+          _standaloneReflectorMode(standaloneReflectorMode) {
     }
 
     virtual ~WrappedBasicPacketSocketFactory() {
@@ -56,6 +827,13 @@ public:
         webrtc::SocketAddress updatedAddress = address;
         if (updatedAddress.port() == 12345) {
             updatedAddress.SetPort(0);
+        }
+        if (_proxy) {
+            if (updatedAddress.family() != AF_INET) {
+                return nullptr;
+            }
+            return std::unique_ptr<webrtc::AsyncPacketSocket>(Socks5UdpPacketSocket::Create(
+                _rawSocketFactory, updatedAddress, min_port, max_port, *_proxy));
         }
         return _impl->CreateUdpSocket(env, updatedAddress, min_port, max_port);
     }
@@ -71,12 +849,24 @@ public:
         if (_standaloneReflectorMode && isSharedReflectorAddress(local_address)) {
             return nullptr;
         }
+        if (_proxy) {
+            Socks5TcpSocketFactory socksFactory(_rawSocketFactory, *_proxy);
+            webrtc::BasicPacketSocketFactory factory(&socksFactory);
+            return factory.CreateClientTcpSocket(env, webrtc::SocketAddress("127.0.0.1", 0),
+                remote_address, tcp_options);
+        }
         return _impl->CreateClientTcpSocket(env, local_address, remote_address, tcp_options);
     }
 
     virtual std::unique_ptr<webrtc::AsyncPacketSocket> CreateClientUdpSocket(const webrtc::Environment &env, const webrtc::SocketAddress &local_address, const webrtc::SocketAddress &remote_address, uint16_t min_port, uint16_t max_port, const webrtc::PacketSocketTcpOptions &options) override {
         if (_standaloneReflectorMode && isSharedReflectorAddress(local_address)) {
             return nullptr;
+        }
+        if (_proxy) {
+            if (options.opts & (OPT_DTLS | OPT_DTLS_INSECURE)) {
+                return nullptr;
+            }
+            return CreateUdpSocket(env, local_address, min_port, max_port);
         }
         return _impl->CreateClientUdpSocket(env, local_address, remote_address, min_port, max_port, options);
     }
@@ -94,6 +884,8 @@ private:
 
 private:
     std::unique_ptr<webrtc::BasicPacketSocketFactory> _impl;
+    webrtc::SocketFactory *_rawSocketFactory;
+    std::optional<Proxy> _proxy;
     bool _standaloneReflectorMode = false;
 };
 
@@ -238,10 +1030,10 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
     
     _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
     if (getCustomParameterBool(_customParameters, "network_standalone_reflectors")) {
-        _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver()), true);
+        _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(_underlyingSocketFactory, _proxy, true);
         _networkManager = std::make_unique<WrappedNetworkManager>(_env, _networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
     } else {
-        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
+        _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(_underlyingSocketFactory, _proxy, false);
         _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
     }
     
@@ -331,6 +1123,10 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
     
     _portAllocator->set_step_delay(webrtc::kMinimumStepDelay);
 
+    if (_proxy) {
+        _portAllocator->SetCandidateFilter(webrtc::CF_RELAY);
+    }
+
     _portAllocator->set_flags(flags);
     _portAllocator->Initialize();
 
@@ -338,6 +1134,9 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
     std::vector<webrtc::RelayServerConfig> turnServers;
 
     for (auto &server : _rtcServers) {
+        if (_proxy && !server.isTurn) {
+            continue;
+        }
         if (server.isTurn) {
             turnServers.push_back(webrtc::RelayServerConfig(
                 webrtc::SocketAddress(server.host, server.port),
