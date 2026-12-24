@@ -370,7 +370,7 @@ public:
 
     webrtc::SocketAddress GetLocalAddress() const override {
         if (_udpSocket) {
-            return _udpSocket->GetLocalAddress();
+            return _logicalAddress;
         }
         return webrtc::SocketAddress();
     }
@@ -527,7 +527,13 @@ private:
             return false;
         }
 
-        if (bindUdpSocket(udp, localAddress, minPort, maxPort) < 0) {
+        // Keep ICE's interface address, but bind the AWG-facing socket to
+        // loopback. The authenticated control request pins its exact port.
+        const bool awg = _proxy.login == "qiqigram-awg" && _proxy.host == "127.0.0.1";
+        const auto bindAddress = awg
+                ? webrtc::SocketAddress(_proxy.host, localAddress.port())
+                : localAddress;
+        if (bindUdpSocket(udp, bindAddress, minPort, maxPort) < 0) {
             RTC_LOG(LS_ERROR)
             << "QiQi SOCKS5 UDP: UDP bind failed: "
             << udp->GetError();
@@ -537,6 +543,10 @@ private:
         }
 
         _udpSocket.reset(udp);
+        _logicalAddress = _udpSocket->GetLocalAddress();
+        if (awg) {
+            _logicalAddress.SetIP(localAddress.ipaddr());
+        }
 
         _udpSocket->SubscribeReadEvent(this, [this](webrtc::Socket *socket) { onUdpRead(socket); });
 
@@ -570,7 +580,7 @@ private:
         webrtc::IPAddress anyIp(anyAddress);
 
         const int result = _controlSocket->Connect(
-                webrtc::SocketAddress(anyIp, 0));
+                awg ? _udpSocket->GetLocalAddress() : webrtc::SocketAddress(anyIp, 0));
 
         if (result < 0) {
             RTC_LOG(LS_ERROR)
@@ -778,6 +788,7 @@ private:
 
     webrtc::Buffer _buffer;
 
+    webrtc::SocketAddress _logicalAddress;
     webrtc::SocketAddress _relayAddress;
 
     std::deque<PendingPacket> _pending;
